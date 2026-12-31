@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ngabsen Admin — Monitoring</title>
+  </head>
+  <body>
+    <script type="module">
+      import init from "./absen_admin_web.js";
+      init().catch((e) => {
+        document.body.innerHTML =
+          '<pre style="color:#fca5a5;padding:24px">Gagal memuat admin app: ' + e + "</pre>";
+      });
+    </script>
+  </body>
+</html>

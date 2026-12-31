@@ -1,0 +1,6 @@
+/target
+/data
+.env
+apps/admin-web/dist/*.wasm
+apps/admin-web/dist/*.js
+apps/admin-web/dist/snippets
