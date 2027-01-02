@@ -1,18 +1,57 @@
+use std::sync::Mutex;
+
 use absen_server::attestation::issue_dev_attestation;
-use absen_server::{app_with_config, Config, Settings};
+use absen_server::migrations::{self, SeedOffice};
+use absen_server::{app_with_config_and_seed, db, Config, Settings};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use tokio_postgres::{Client, NoTls};
 use tower::ServiceExt;
 
 const SECRET: &str = "test-secret";
+/// Integration tests reset the public schema; serialize them on one database.
+static DB_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_db_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://absen:absen@127.0.0.1:5432/absen_test".into())
+}
+
+fn seed_office() -> SeedOffice {
+    SeedOffice {
+        latitude: -6.2,
+        longitude: 106.8,
+        radius_m: 150.0,
+    }
+}
+
+async fn test_client() -> Client {
+    let (client, connection) = tokio_postgres::connect(&test_db_url(), NoTls)
+        .await
+        .expect("connect test database");
+    tokio::spawn(async move {
+        connection.await.expect("test postgres connection");
+    });
+    client
+}
+
+async fn reset_test_db() -> Client {
+    let client = test_client().await;
+    client
+        .batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .await
+        .expect("reset test schema");
+    client
+}
 
 struct Ctx {
     app: axum::Router,
     dir: String,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Ctx {
@@ -21,7 +60,9 @@ impl Drop for Ctx {
     }
 }
 
-fn setup() -> Ctx {
+async fn setup() -> Ctx {
+    let guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_test_db().await;
     let dir = std::env::temp_dir().join(format!(
         "absen-test-{}-{}",
         std::process::id(),
@@ -33,7 +74,7 @@ fn setup() -> Ctx {
     std::fs::create_dir_all(&dir).unwrap();
     let config = Config {
         bind: "127.0.0.1:0".into(),
-        database_path: dir.join("absen.db").to_string_lossy().to_string(),
+        database_url: test_db_url(),
         photo_dir: dir.join("photos").to_string_lossy().to_string(),
         attestation_secret: SECRET.into(),
         bootstrap_admin_code: "ADMIN".into(),
@@ -41,18 +82,22 @@ fn setup() -> Ctx {
         cors_origin: "*".into(),
         admin_web_dir: dir.join("no-admin-web").to_string_lossy().to_string(),
     };
-    let mut settings = Settings::default();
-    settings.office_lat = -6.2;
-    settings.office_lon = 106.8;
-    settings.office_radius_m = 150.0;
-    let (app, _state) = app_with_config(config, settings);
+    let (app, _state) =
+        app_with_config_and_seed(config, Settings::default(), seed_office()).await;
     Ctx {
         app,
         dir: dir.to_string_lossy().to_string(),
+        _guard: guard,
     }
 }
 
-async fn send(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         b = b.header("authorization", format!("Bearer {t}"));
@@ -72,13 +117,27 @@ async fn send(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, 
 }
 
 async fn login(app: &axum::Router, code: &str, password: &str) -> Value {
-    let (s, v) = send(app, "POST", "/api/auth/login", None, Some(json!({"employee_code": code, "password": password}))).await;
+    let (s, v) = send(
+        app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({"employee_code": code, "password": password})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "login failed: {v}");
     v
 }
 
 async fn challenge(app: &axum::Router, token: &str, purpose: &str) -> String {
-    let (s, v) = send(app, "POST", "/api/challenge", Some(token), Some(json!({"purpose": purpose}))).await;
+    let (s, v) = send(
+        app,
+        "POST",
+        "/api/challenge",
+        Some(token),
+        Some(json!({"purpose": purpose})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "challenge failed: {v}");
     v["nonce"].as_str().unwrap().to_string()
 }
@@ -119,7 +178,7 @@ fn good_location() -> Value {
 
 #[tokio::test]
 async fn full_flow_strict_anti_mock_and_monitoring() {
-    let ctx = setup();
+    let ctx = setup().await;
     let app = &ctx.app;
 
     // Admin bootstrap login + create employee.
@@ -183,7 +242,7 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     assert_eq!(v["enrolled"], true);
     assert_eq!(v["embedding_dim"], 128);
 
-    // Successful clock-in with matching face.
+    // Successful clock-in with matching face and current office radius.
     let nonce = challenge(app, &token, "clock").await;
     let (s, v) = send(
         app,
@@ -204,6 +263,9 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     assert_eq!(s, StatusCode::OK, "clock failed: {v}");
     assert!(v["face_score"].as_f64().unwrap() > 0.99);
     assert!(v["distance_m"].as_f64().unwrap() < 1.0);
+    assert_eq!(v["range_status"], "in_range");
+    assert_eq!(v["office"]["radius_m"], 150.0);
+    assert_eq!(v["office"]["name"], "Kantor Utama");
 
     // Replay same challenge => rejected.
     let (s, v) = send(
@@ -245,7 +307,11 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["error"]["code"], "integrity_failed");
-    assert!(v["error"]["details"]["violations"].as_array().unwrap().iter().any(|x| x == "mock_location_flag"));
+    assert!(v["error"]["details"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "mock_location_flag"));
 
     // Rooted device => 403.
     let nonce = challenge(app, &token, "clock").await;
@@ -267,7 +333,11 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert!(v["error"]["details"]["violations"].as_array().unwrap().iter().any(|x| x == "rooted_device"));
+    assert!(v["error"]["details"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "rooted_device"));
 
     // Missing attestation token => 403.
     let nonce = challenge(app, &token, "clock").await;
@@ -332,6 +402,7 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["error"]["code"], "outside_geofence");
+    assert_eq!(v["error"]["details"]["reason"], "outside_radius");
 
     // Desktop platform is rejected for clocking.
     let nonce = challenge(app, &token, "clock").await;
@@ -354,13 +425,19 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert!(v["error"]["details"]["violations"].as_array().unwrap().iter().any(|x| x == "platform_not_allowed"));
+    assert!(v["error"]["details"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "platform_not_allowed"));
 
-    // Employee sees own records.
+    // Employee sees own records with radius snapshot.
     let (s, v) = send(app, "GET", "/api/me/attendance", Some(&token), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["kind"], "in");
+    assert_eq!(v["items"][0]["office_radius_m"], 150.0);
+    assert_eq!(v["items"][0]["range_status"], "in_range");
 
     // Admin monitoring sees attendance + rejections + overview.
     let (s, v) = send(app, "GET", "/api/admin/attendance", Some(&admin_token), None).await;
@@ -383,15 +460,196 @@ async fn full_flow_strict_anti_mock_and_monitoring() {
     let (s, _) = send(app, "GET", "/api/admin/overview", Some(&token), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    // Admin can update geofence settings.
+    // Global policy no longer carries office coordinates/radius.
     let (s, v) = send(
         app,
         "PUT",
         "/api/admin/settings",
         Some(&admin_token),
-        Some(json!({"office_radius_m": 300.0})),
+        Some(json!({"max_accuracy_m": 75.0})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["office_radius_m"], 300.0);
+    assert_eq!(v["max_accuracy_m"], 75.0);
+    assert!(v.get("office_radius_m").is_none());
+    assert!(v.get("office_lat").is_none());
+    assert!(v.get("office_lon").is_none());
+}
+
+#[tokio::test]
+async fn migration_v1_to_v2_preserves_data_and_strips_office_coords() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut client = reset_test_db().await;
+    client
+        .batch_execute(migrations::MIGRATION_V1_SQL)
+        .await
+        .unwrap();
+
+    // Legacy v1 policy with single-office coordinates.
+    let legacy_policy = json!({
+        "office_lat": -6.2,
+        "office_lon": 106.8,
+        "office_radius_m": 220.0,
+        "max_accuracy_m": 100.0,
+        "require_attestation": true,
+        "allow_platforms": ["android", "ios"]
+    })
+    .to_string();
+    client
+        .execute(
+            "INSERT INTO settings (key, value) VALUES ('policy', $1)",
+            &[&legacy_policy],
+        )
+        .await
+        .unwrap();
+
+    let hash = db::hash_password("password123").unwrap();
+    let emp_id: i64 = client
+        .query_one(
+            "INSERT INTO employees (employee_code, name, password_hash, role, created_at)
+             VALUES ('LEGACY1', 'Legacy User', $1, 'employee', '2026-12-31T00:00:00+00:00')
+             RETURNING id",
+            &[&hash],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    client
+        .execute(
+            "INSERT INTO attendance
+             (employee_id, kind, ts, lat, lon, accuracy_m, distance_m, face_score, liveness, integrity_json, photo_path)
+             VALUES ($1, 'in', '2026-12-31T03:15:00+00:00', -6.2, 106.8, 15.0, 8.5, 0.95, 0.98, '{}', 'legacy.jpg')",
+            &[&emp_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO rejections (employee_id, kind, ts, code, detail_json)
+             VALUES ($1, 'in', '2026-12-31T03:16:00+00:00', 'outside_geofence', '{}')",
+            &[&emp_id],
+        )
+        .await
+        .unwrap();
+
+    // Env seed differs from legacy policy: legacy data must win.
+    let fallback = SeedOffice {
+        latitude: -6.1754,
+        longitude: 106.8272,
+        radius_m: 150.0,
+    };
+    migrations::run(&mut client, fallback).await.unwrap();
+
+    let versions: Vec<i64> = client
+        .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(versions, vec![1, 2]);
+
+    let office = client
+        .query_one("SELECT id, name, latitude, longitude, radius_m FROM offices WHERE code='DEFAULT'", &[])
+        .await
+        .unwrap();
+    let office_id: i64 = office.get(0);
+    assert_eq!(office.get::<_, String>(1), "Kantor Utama");
+    assert_eq!(office.get::<_, f64>(2), -6.2);
+    assert_eq!(office.get::<_, f64>(3), 106.8);
+    assert_eq!(office.get::<_, f64>(4), 220.0);
+
+    let assigned: Option<i64> = client
+        .query_one("SELECT office_id FROM employees WHERE id=$1", &[&emp_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(assigned, Some(office_id));
+
+    let row = client
+        .query_one(
+            "SELECT id, latitude, longitude, local_date, office_id, office_name,
+                    office_radius_m, range_status, photo_path
+             FROM attendance",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+    assert_eq!(row.get::<_, f64>(1), -6.2);
+    assert_eq!(row.get::<_, f64>(2), 106.8);
+    assert_eq!(row.get::<_, String>(3), "2026-12-31");
+    assert_eq!(row.get::<_, i64>(4), office_id);
+    assert_eq!(row.get::<_, String>(5), "Kantor Utama");
+    assert_eq!(row.get::<_, f64>(6), 220.0);
+    assert_eq!(row.get::<_, String>(7), "in_range");
+    assert_eq!(row.get::<_, String>(8), "legacy.jpg");
+
+    let policy: String = client
+        .query_one("SELECT value FROM settings WHERE key='policy'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let policy: Value = serde_json::from_str(&policy).unwrap();
+    assert!(policy.get("office_lat").is_none());
+    assert!(policy.get("office_lon").is_none());
+    assert!(policy.get("office_radius_m").is_none());
+    assert_eq!(policy["photo_required"], true);
+    assert_eq!(policy["enforce_daily_once"], true);
+    assert_eq!(policy["require_face_verification"], false);
+
+    let history_count: i64 = client
+        .query_one("SELECT COUNT(*) FROM office_radius_history", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(history_count, 0);
+
+    // Re-running migrations is a no-op.
+    migrations::run(&mut client, fallback).await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_database_uses_seed_office_when_no_legacy_policy() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut client = reset_test_db().await;
+    let seed = SeedOffice {
+        latitude: -7.25,
+        longitude: 112.75,
+        radius_m: 300.0,
+    };
+    migrations::run(&mut client, seed).await.unwrap();
+
+    let row = client
+        .query_one("SELECT latitude, longitude, radius_m FROM offices WHERE code='DEFAULT'", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, f64>(0), -7.25);
+    assert_eq!(row.get::<_, f64>(1), 112.75);
+    assert_eq!(row.get::<_, f64>(2), 300.0);
+
+    let count: i64 = client
+        .query_one("SELECT COUNT(*) FROM settings", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0); // db::open seeds global policy on startup
+}
+
+#[test]
+fn seed_office_validation_rejects_invalid_values() {
+    assert!(SeedOffice {
+        latitude: 91.0,
+        longitude: 0.0,
+        radius_m: 100.0,
+    }
+    .validated()
+    .is_err());
+    assert!(SeedOffice {
+        latitude: 0.0,
+        longitude: 0.0,
+        radius_m: 5.0,
+    }
+    .validated()
+    .is_err());
 }

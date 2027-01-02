@@ -1,8 +1,8 @@
 # Ngabsen — Absensi Masuk/Pulang (Wajah + Lokasi, Anti-Mock)
 
-Implementasi clean-room dengan Rust: server absensi (Axum + SQLite), aturan
-inti anti-mock/geofence/face-match yang dipakai bersama, dan dashboard admin
-**Dioxus** (web) untuk monitoring.
+Implementasi clean-room dengan Rust: server absensi (Axum + PostgreSQL via
+Docker Compose), aturan inti anti-mock/geofence/radius dinamis yang dipakai
+bersama, dan dashboard admin **Dioxus** (web) untuk monitoring.
 
 > Mobile clock-in (Dioxus Android/iOS + kamera + ONNX + Play Integrity/App
 > Attest) adalah milestone berikutnya; lihat [Rencana mobile](#rencana-mobile).
@@ -10,8 +10,8 @@ inti anti-mock/geofence/face-match yang dipakai bersama, dan dashboard admin
 ## Struktur
 
 ```
-crates/core      # logika murni: kebijakan anti-mock ketat, geofence, verifikasi embedding wajah
-crates/server    # REST API Axum + SQLite + auth + audit + serve dashboard di /admin
+crates/core      # logika murni: anti-mock ketat, haversine/evaluate_radius, verifikasi embedding wajah
+crates/server    # REST API Axum + PostgreSQL + migrasi berversi + auth + audit + /admin
 apps/admin-web   # dashboard monitoring Dioxus (Rust -> WASM)
 ```
 
@@ -19,10 +19,18 @@ apps/admin-web   # dashboard monitoring Dioxus (Rust -> WASM)
 
 ```bash
 cp .env.example .env    # sesuaikan secret/kantor
+docker compose up -d db # PostgreSQL 16 (+ database absen_test untuk integration test)
 set -a; source .env; set +a
 cargo run -p absen-server
 # buka http://localhost:8080/admin/  (admin default: ADMIN / admin12345)
 ```
+
+Migrasi dijalankan otomatis saat server mulai (`schema_migrations`):
+`v1` = skema lama kantor tunggal, `v2` = `offices`, `office_radius_history`,
+`radius_override_m`, dan snapshot radius/jarak pada `attendance`. Bila policy
+lama memuat `office_lat`/`office_lon`/`office_radius_m`, nilai itu dipindahkan
+ke kantor `DEFAULT` dan dihapus dari `settings.policy`; koordinat default dari
+env hanya dipakai bila policy lama tidak memilikinya.
 
 Build ulang dashboard Dioxus setelah mengubah `apps/admin-web/src/main.rs`:
 
@@ -42,12 +50,12 @@ Server otomatis menyajikan `apps/admin-web/dist` di `/admin/`
 cargo test -p absen-core -p absen-server
 ```
 
-- `absen-core`: 15 unit test (anti-mock, geofence haversine, cosine/liveness,
-  validasi header JPEG/PNG, guard dimensi).
-- `absen-server`: 1 integration test end-to-end: login admin → buat karyawan →
-  enroll selfie → clock-in sukses → replay challenge ditolak → mock location,
-  root, tanpa attestation, wajah salah, di luar geofence, platform desktop
-  ditolak → monitoring admin & settings.
+- `absen-core`: 19 unit test (anti-mock, geofence haversine, `evaluate_radius`
+  pada batas tepat/akurasi/koordinat tidak valid, cosine/liveness, validasi
+  header JPEG/PNG, guard dimensi).
+- `absen-server`: 4 integration test terhadap PostgreSQL (`absen_test`): alur
+  absen end-to-end + migrasi v1→v2 tanpa kehilangan data + seed kantor default
+  + validasi seed.
 
 ## Alur & API
 

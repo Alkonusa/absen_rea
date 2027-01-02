@@ -12,7 +12,7 @@ async fn main() {
     let config = Config::from_env();
     let initial = Settings::from_env();
     let bind = config.bind.clone();
-    let (app, state) = app_with_config(config, initial);
+    let (app, state) = app_with_config(config, initial).await;
     let addr = api::socket_addr(&bind);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

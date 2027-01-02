@@ -14,7 +14,9 @@ pub use anti_mock::{evaluate_device, PolicyConfig, PolicyViolation, Verdict};
 pub use face::{
     cosine_similarity, normalize_embedding, verify_face, FaceError, FaceThresholds,
 };
-pub use geo::{distance_m, inside_geofence, GeoPoint, Geofence};
+pub use geo::{
+    distance_m, evaluate_radius, inside_geofence, GeoPoint, Geofence, RadiusCheck, RadiusReason,
+};
 pub use types::{
-    AttestationVerdict, AttendanceKind, DeviceSignals, LocationFix, Platform,
+    AttestationVerdict, AttendanceKind, DeviceSignals, LocationFix, Office, Platform,
 };

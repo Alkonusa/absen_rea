@@ -40,6 +40,18 @@ pub enum AttestationVerdict {
     Invalid,
 }
 
+/// An office with an admin-managed geofence radius (metres).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Office {
+    pub id: i64,
+    pub code: String,
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Effective radius in metres (may include an employee override).
+    pub radius_m: f64,
+}
+
 /// Location fix produced by the platform location provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocationFix {

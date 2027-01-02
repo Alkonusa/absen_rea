@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use absen_core::face::{validate_image_header, normalize_embedding, cosine_similarity};
 use absen_core::{
-    evaluate_device, inside_geofence, verify_face, AttendanceKind, DeviceSignals, FaceError,
-    LocationFix,
+    evaluate_device, evaluate_radius, verify_face, AttendanceKind, DeviceSignals, FaceError,
+    GeoPoint, LocationFix,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -14,19 +14,20 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;
+use tokio_postgres::types::ToSql;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 
 use crate::attestation::{issue_dev_attestation, verify_token};
 use crate::config::{Config, Settings, SettingsPatch};
 use crate::db::{
-    self, embedding_to_blob, hash_password, is_enrolled, load_settings, save_settings,
-    verify_password, Db, SessionInfo,
+    self, embedding_to_blob, execute, get_employee_office, hash_password, is_enrolled,
+    load_settings, query, save_settings, verify_password, Db, SessionInfo,
 };
 
 #[derive(Clone)]
@@ -160,41 +161,52 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn require_auth(state: &AppState, headers: &HeaderMap) -> ApiResult<SessionInfo> {
+async fn require_auth(state: &AppState, headers: &HeaderMap) -> ApiResult<SessionInfo> {
     let token = bearer(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
     db::session_from_token(&state.db, &token)
+        .await
         .ok_or_else(|| ApiError::unauthorized("invalid or expired session"))
 }
 
-fn require_admin(state: &AppState, headers: &HeaderMap) -> ApiResult<SessionInfo> {
-    let s = require_auth(state, headers)?;
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> ApiResult<SessionInfo> {
+    let s = require_auth(state, headers).await?;
     if s.role != "admin" {
         return Err(ApiError::forbidden("forbidden", "admin role required"));
     }
     Ok(s)
 }
 
-fn log_rejection(
+async fn count_rows(db: &Db, sql: &str, params: &[&(dyn ToSql + Sync)]) -> i64 {
+    query(db, sql, params)
+        .await
+        .ok()
+        .and_then(|rows| rows.first().map(|r| r.get(0)))
+        .unwrap_or(0)
+}
+
+async fn log_rejection(
     db: &Db,
     employee_id: i64,
     kind: &str,
     code: &str,
     detail: &Value,
 ) {
-    let c = db.lock().unwrap();
-    let _ = c.execute(
-        "INSERT INTO rejections (employee_id, kind, ts, code, detail_json) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            employee_id,
-            kind,
-            db::now(),
-            code,
-            serde_json::to_string(detail).unwrap_or_else(|_| "{}".into())
+    let _ = execute(
+        db,
+        "INSERT INTO rejections (employee_id, kind, ts, code, detail_json) VALUES ($1, $2, $3, $4, $5)",
+        &[
+            &employee_id,
+            &kind,
+            &db::now(),
+            &code,
+            &serde_json::to_string(detail).unwrap_or_else(|_| "{}".into()),
         ],
-    );
+    )
+    .await;
 }
 
-fn save_photo(photo_dir: &str, employee_id: i64, b64: &str) -> Result<String, String> {
+/// Save a validated JPEG/PNG and return (filename, sha256 hex).
+fn save_photo(photo_dir: &str, employee_id: i64, b64: &str) -> Result<(String, String), String> {
     let raw = STANDARD
         .decode(b64.as_bytes())
         .map_err(|_| "invalid base64 photo".to_string())?;
@@ -205,7 +217,8 @@ fn save_photo(photo_dir: &str, employee_id: i64, b64: &str) -> Result<String, St
     let name = format!("{}_{}.{}", employee_id, random_hex(16), ext);
     std::fs::write(std::path::Path::new(photo_dir).join(&name), &raw)
         .map_err(|e| e.to_string())?;
-    Ok(name)
+    let sha256 = hex::encode(Sha256::digest(&raw));
+    Ok((name, sha256))
 }
 
 // ---------------------------------------------------------------------------
@@ -236,23 +249,25 @@ async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Json<LoginRes>> {
-    let row: Option<(i64, String, String, String, String)> = {
-        let c = state.db.lock().unwrap();
-        c.query_row(
-            "SELECT id, employee_code, name, password_hash, role FROM employees WHERE employee_code = ?1",
-            params![req.employee_code.trim()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()
-        .map_err(|e| ApiError::internal(e.to_string()))?
-    };
-    let Some((id, code, name, hash, role)) = row else {
+    let rows = query(
+        &state.db,
+        "SELECT id, employee_code, name, password_hash, role FROM employees WHERE employee_code = $1",
+        &[&req.employee_code.trim()],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let Some(row) = rows.first() else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
             "employee code or password is wrong",
         ));
     };
+    let id: i64 = row.get(0);
+    let code: String = row.get(1);
+    let name: String = row.get(2);
+    let hash: String = row.get(3);
+    let role: String = row.get(4);
     if !verify_password(&req.password, &hash) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -261,8 +276,10 @@ async fn login(
         ));
     }
     let token = random_token(48);
-    db::create_session(&state.db, id, &token).map_err(|e| ApiError::internal(e.to_string()))?;
-    let enrolled = is_enrolled(&state.db, id);
+    db::create_session(&state.db, id, &token)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let enrolled = is_enrolled(&state.db, id).await;
     Ok(Json(LoginRes {
         token,
         role,
@@ -287,13 +304,14 @@ async fn challenge(
     headers: HeaderMap,
     Json(req): Json<ChallengeReq>,
 ) -> ApiResult<Json<Value>> {
-    let sess = require_auth(&state, &headers)?;
+    let sess = require_auth(&state, &headers).await?;
     if req.purpose != "enroll" && req.purpose != "clock" {
         return Err(ApiError::bad("invalid_purpose", "purpose must be enroll or clock"));
     }
     let nonce = random_hex(24);
     let ttl = 120i64;
     db::insert_challenge(&state.db, sess.employee_id, &nonce, &req.purpose, ttl)
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({
         "nonce": nonce,
@@ -319,7 +337,7 @@ async fn dev_attest(
     if std::env::var("ENABLE_DEV_ATTEST").unwrap_or_else(|_| "1".into()) != "1" {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found", "disabled"));
     }
-    let _ = require_auth(&state, &headers)?;
+    let _ = require_auth(&state, &headers).await?;
     let token = issue_dev_attestation(&state.config.attestation_secret, &req.nonce, &req.platform);
     Ok(Json(json!({"token": token})))
 }
@@ -330,7 +348,7 @@ async fn dev_attest(
 
 /// Verify attestation token + strict device policy. Returns Ok(()) or logs the
 /// rejection and returns 403.
-fn integrity_gate(
+async fn integrity_gate(
     state: &AppState,
     settings: &Settings,
     employee_id: i64,
@@ -351,7 +369,7 @@ fn integrity_gate(
                     .unwrap_or_default();
                 if payload.platform != declared {
                     let detail = json!({"reason": "attestation platform mismatch", "token_platform": payload.platform, "declared": declared});
-                    log_rejection(&state.db, employee_id, kind, "attestation_invalid", &detail);
+                    log_rejection(&state.db, employee_id, kind, "attestation_invalid", &detail).await;
                     return Err(ApiError::forbidden(
                         "attestation_invalid",
                         "attestation platform does not match the declared platform",
@@ -361,7 +379,7 @@ fn integrity_gate(
             }
             Err(reason) => {
                 let detail = json!({"reason": reason});
-                log_rejection(&state.db, employee_id, kind, "attestation_invalid", &detail);
+                log_rejection(&state.db, employee_id, kind, "attestation_invalid", &detail).await;
                 return Err(ApiError::forbidden(
                     "attestation_invalid",
                     "platform attestation token is invalid for this challenge",
@@ -376,7 +394,7 @@ fn integrity_gate(
     if !verdict.allowed {
         let codes: Vec<&str> = verdict.violations.iter().map(|v| v.code()).collect();
         let detail = json!({"violations": codes});
-        log_rejection(&state.db, employee_id, kind, "integrity_failed", &detail);
+        log_rejection(&state.db, employee_id, kind, "integrity_failed", &detail).await;
         return Err(ApiError::forbidden(
             "integrity_failed",
             "device failed strict anti-mock / integrity checks",
@@ -408,10 +426,10 @@ async fn enroll(
     headers: HeaderMap,
     Json(req): Json<EnrollReq>,
 ) -> ApiResult<Json<Value>> {
-    let sess = require_auth(&state, &headers)?;
-    let settings = load_settings(&state.db);
+    let sess = require_auth(&state, &headers).await?;
+    let settings = load_settings(&state.db).await;
 
-    if !db::consume_challenge(&state.db, sess.employee_id, &req.challenge_nonce, "enroll") {
+    if !db::consume_challenge(&state.db, sess.employee_id, &req.challenge_nonce, "enroll").await {
         return Err(ApiError::bad(
             "challenge_invalid",
             "challenge is missing, expired, already used, or for another purpose",
@@ -426,7 +444,8 @@ async fn enroll(
         &req.challenge_nonce,
         &req.signals,
         &req.location,
-    )?;
+    )
+    .await?;
 
     let thresholds = settings.thresholds();
     let embedding = normalize_embedding(&req.embedding, thresholds.min_dim, thresholds.max_dim)
@@ -441,10 +460,10 @@ async fn enroll(
         .photo_base64
         .as_deref()
         .ok_or_else(|| ApiError::bad("photo_required", "enrollment requires a selfie image"))?;
-    let photo_name = save_photo(&state.config.photo_dir, sess.employee_id, photo_b64)
+    let (photo_name, _photo_sha256) = save_photo(&state.config.photo_dir, sess.employee_id, photo_b64)
         .map_err(|e| ApiError::bad("invalid_photo", e))?;
 
-    if is_enrolled(&state.db, sess.employee_id) && !req.replace {
+    if is_enrolled(&state.db, sess.employee_id).await && !req.replace {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "already_enrolled",
@@ -453,20 +472,25 @@ async fn enroll(
     }
 
     let blob = embedding_to_blob(&embedding);
-    {
-        let c = state.db.lock().unwrap();
-        c.execute(
-            "INSERT INTO face_templates (employee_id, embedding, liveness, photo_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(employee_id) DO UPDATE SET
-               embedding=excluded.embedding,
-               liveness=excluded.liveness,
-               photo_path=excluded.photo_path,
-               created_at=excluded.created_at",
-            params![sess.employee_id, blob, req.liveness, photo_name, db::now()],
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    }
+    execute(
+        &state.db,
+        "INSERT INTO face_templates (employee_id, embedding, liveness, photo_path, created_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT(employee_id) DO UPDATE SET
+           embedding=EXCLUDED.embedding,
+           liveness=EXCLUDED.liveness,
+           photo_path=EXCLUDED.photo_path,
+           created_at=EXCLUDED.created_at",
+        &[
+            &sess.employee_id,
+            &blob,
+            &(req.liveness as f64),
+            &photo_name,
+            &db::now(),
+        ],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
 
     Ok(Json(json!({
         "enrolled": true,
@@ -497,12 +521,12 @@ async fn clock(
     headers: HeaderMap,
     Json(req): Json<ClockReq>,
 ) -> ApiResult<Json<Value>> {
-    let sess = require_auth(&state, &headers)?;
-    let settings = load_settings(&state.db);
+    let sess = require_auth(&state, &headers).await?;
+    let settings = load_settings(&state.db).await;
     let kind = req.kind.as_str();
 
     // Consume the challenge first: replaying a nonce is always rejected.
-    if !db::consume_challenge(&state.db, sess.employee_id, &req.challenge_nonce, "clock") {
+    if !db::consume_challenge(&state.db, sess.employee_id, &req.challenge_nonce, "clock").await {
         return Err(ApiError::bad(
             "challenge_invalid",
             "challenge is missing, expired, already used, or for another purpose",
@@ -517,9 +541,10 @@ async fn clock(
         &req.challenge_nonce,
         &req.signals,
         &req.location,
-    )?;
+    )
+    .await?;
 
-    let Some(stored) = db::get_template(&state.db, sess.employee_id) else {
+    let Some(stored) = db::get_template(&state.db, sess.employee_id).await else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "not_enrolled",
@@ -533,15 +558,28 @@ async fn clock(
 
     match verify_face(&stored, &req.embedding, req.liveness, thresholds) {
         Ok(v) => {
-            let fence = settings.geofence();
-            let geo = inside_geofence(&req.location, fence, settings.max_accuracy_m);
-            if !geo.allowed {
+            // The server is the sole authority for the effective office radius.
+            let Some(office) = get_employee_office(&state.db, sess.employee_id).await else {
+                let detail = json!({"reason": "no_active_office"});
+                log_rejection(&state.db, sess.employee_id, kind, "outside_geofence", &detail).await;
+                return Err(ApiError::forbidden("outside_geofence", "no active office assigned")
+                    .with_details(detail));
+            };
+            let radius_check = evaluate_radius(
+                &req.location,
+                GeoPoint { lat: office.latitude, lon: office.longitude },
+                office.radius_m,
+                settings.max_accuracy_m,
+            );
+            if !radius_check.allowed {
                 let detail = json!({
-                    "distance_m": geo.distance_m,
-                    "radius_m": settings.office_radius_m,
+                    "reason": radius_check.reason.as_str(),
+                    "distance_m": radius_check.distance_m,
+                    "radius_m": office.radius_m,
                     "accuracy_m": req.location.accuracy_m,
+                    "office_id": office.id,
                 });
-                log_rejection(&state.db, sess.employee_id, kind, "outside_geofence", &detail);
+                log_rejection(&state.db, sess.employee_id, kind, "outside_geofence", &detail).await;
                 return Err(ApiError::forbidden(
                     "outside_geofence",
                     "location is outside the allowed office area",
@@ -549,21 +587,27 @@ async fn clock(
                 .with_details(detail));
             }
 
-            let photo_name = match req.photo_base64.as_deref() {
+            let (photo_name, photo_sha256) = match req.photo_base64.as_deref() {
                 Some(b64) if !b64.is_empty() => match save_photo(
                     &state.config.photo_dir,
                     sess.employee_id,
                     b64,
                 ) {
-                    Ok(name) => Some(name),
+                    Ok(pair) => pair,
                     Err(e) => {
                         return Err(ApiError::bad("invalid_photo", e));
                     }
                 },
-                _ => None,
+                _ => (String::new(), String::new()),
             };
 
             let ts = db::now();
+            let local_date = db::today_jakarta();
+            let range_status = if radius_check.distance_m > office.radius_m {
+                "out_of_range"
+            } else {
+                "in_range"
+            };
             let integrity = json!({
                 "platform": req.signals.platform,
                 "attestation": "verified",
@@ -571,39 +615,61 @@ async fn clock(
                 "accuracy_m": req.location.accuracy_m,
                 "is_mock": req.location.is_mock,
             });
-            let id: i64 = {
-                let c = state.db.lock().unwrap();
-                c.execute(
-                    "INSERT INTO attendance
-                     (employee_id, kind, ts, lat, lon, accuracy_m, distance_m, face_score, liveness, integrity_json, photo_path)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        sess.employee_id,
-                        kind,
-                        ts,
-                        req.location.lat,
-                        req.location.lon,
-                        req.location.accuracy_m,
-                        geo.distance_m,
-                        v.similarity,
-                        v.liveness,
-                        integrity.to_string(),
-                        photo_name
-                    ],
-                )
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-                c.last_insert_rowid()
-            };
+            let rows = query(
+                &state.db,
+                "INSERT INTO attendance
+                 (employee_id, kind, ts, local_date, timezone,
+                  office_id, office_name, office_lat, office_lon, office_radius_m,
+                  latitude, longitude, accuracy_m, distance_m, range_status,
+                  address, photo_path, photo_sha256, face_score, liveness, integrity_json)
+                 VALUES ($1, $2, $3, $4, 'Asia/Jakarta',
+                         $5, $6, $7, $8, $9,
+                         $10, $11, $12, $13, $14,
+                         NULL, $15, $16, $17, $18, $19)
+                 RETURNING id",
+                &[
+                    &sess.employee_id,
+                    &kind,
+                    &ts,
+                    &local_date,
+                    &office.id,
+                    &office.name,
+                    &office.latitude,
+                    &office.longitude,
+                    &office.radius_m,
+                    &req.location.lat,
+                    &req.location.lon,
+                    &req.location.accuracy_m,
+                    &radius_check.distance_m,
+                    &range_status,
+                    &photo_name,
+                    &photo_sha256,
+                    &(v.similarity as f64),
+                    &(v.liveness as f64),
+                    &integrity.to_string(),
+                ],
+            )
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            let id: i64 = rows[0].get(0);
 
             Ok(Json(json!({
                 "id": id,
                 "kind": kind,
                 "ts": ts,
-                "distance_m": geo.distance_m,
+                "office": {
+                    "id": office.id,
+                    "name": office.name,
+                    "latitude": office.latitude,
+                    "longitude": office.longitude,
+                    "radius_m": office.radius_m,
+                },
+                "distance_m": radius_check.distance_m,
+                "range_status": range_status,
                 "face_score": v.similarity,
                 "face_threshold": v.threshold,
                 "liveness": v.liveness,
-                "photo": photo_name,
+                "photo": if photo_name.is_empty() { None::<String> } else { Some(photo_name) },
             })))
         }
         Err(err) => {
@@ -617,7 +683,7 @@ async fn clock(
                 "threshold": thresholds.match_threshold,
                 "liveness": req.liveness,
             });
-            log_rejection(&state.db, sess.employee_id, kind, code, &detail);
+            log_rejection(&state.db, sess.employee_id, kind, code, &detail).await;
             Err(ApiError::forbidden(code, msg).with_details(detail))
         }
     }
@@ -631,8 +697,8 @@ async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let sess = require_auth(&state, &headers)?;
-    let enrolled = is_enrolled(&state.db, sess.employee_id);
+    let sess = require_auth(&state, &headers).await?;
+    let enrolled = is_enrolled(&state.db, sess.employee_id).await;
     Ok(Json(json!({
         "employee_id": sess.employee_id,
         "employee_code": sess.employee_code,
@@ -653,35 +719,39 @@ async fn my_attendance(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> ApiResult<Json<Value>> {
-    let sess = require_auth(&state, &headers)?;
+    let sess = require_auth(&state, &headers).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let c = state.db.lock().unwrap();
-    let mut stmt = c
-        .prepare(
-            "SELECT id, kind, ts, lat, lon, accuracy_m, distance_m, face_score, liveness, photo_path
-             FROM attendance WHERE employee_id = ?1 ORDER BY id DESC LIMIT ?2",
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let rows: Vec<Value> = stmt
-        .query_map(params![sess.employee_id, limit], |r| {
-            let photo: Option<String> = r.get(9)?;
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "ts": r.get::<_, String>(2)?,
-                "lat": r.get::<_, f64>(3)?,
-                "lon": r.get::<_, f64>(4)?,
-                "accuracy_m": r.get::<_, f64>(5)?,
-                "distance_m": r.get::<_, f64>(6)?,
-                "face_score": r.get::<_, f64>(7)?,
-                "liveness": r.get::<_, f64>(8)?,
-                "photo_url": photo.map(|p| format!("/api/photos/{p}")),
-            }))
+    let rows = query(
+        &state.db,
+        "SELECT id, kind, ts, latitude, longitude, accuracy_m, distance_m,
+                face_score, liveness, photo_path, office_id, office_radius_m, range_status
+         FROM attendance WHERE employee_id = $1 ORDER BY id DESC LIMIT $2",
+        &[&sess.employee_id, &limit],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let photo: String = r.get(9);
+            json!({
+                "id": r.get::<_, i64>(0),
+                "kind": r.get::<_, String>(1),
+                "ts": r.get::<_, String>(2),
+                "lat": r.get::<_, f64>(3),
+                "lon": r.get::<_, f64>(4),
+                "accuracy_m": r.get::<_, f64>(5),
+                "distance_m": r.get::<_, f64>(6),
+                "face_score": r.get::<_, f64>(7),
+                "liveness": r.get::<_, f64>(8),
+                "office_id": r.get::<_, i64>(10),
+                "office_radius_m": r.get::<_, f64>(11),
+                "range_status": r.get::<_, String>(12),
+                "photo_url": if photo.is_empty() { None::<String> } else { Some(format!("/api/photos/{photo}")) },
+            })
         })
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .filter_map(|r| r.ok())
         .collect();
-    Ok(Json(json!({"items": rows})))
+    Ok(Json(json!({"items": items})))
 }
 
 // ---------------------------------------------------------------------------
@@ -692,28 +762,29 @@ async fn admin_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&state, &headers)?;
+    require_admin(&state, &headers).await?;
     let today = Utc::now().format("%Y-%m-%d").to_string();
-    let c = state.db.lock().unwrap();
-    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> i64 {
-        c.query_row(sql, p, |r| r.get(0)).unwrap_or(0)
-    };
-    let employees = count("SELECT COUNT(*) FROM employees", &[]);
-    let enrolled = count("SELECT COUNT(*) FROM face_templates", &[]);
-    let today_in = count(
-        "SELECT COUNT(*) FROM attendance WHERE kind='in' AND substr(ts,1,10)=?1",
+    let employees = count_rows(&state.db, "SELECT COUNT(*) FROM employees", &[]).await;
+    let enrolled = count_rows(&state.db, "SELECT COUNT(*) FROM face_templates", &[]).await;
+    let today_in = count_rows(
+        &state.db,
+        "SELECT COUNT(*) FROM attendance WHERE kind='in' AND substr(ts,1,10)=$1",
         &[&today],
-    );
-    let today_out = count(
-        "SELECT COUNT(*) FROM attendance WHERE kind='out' AND substr(ts,1,10)=?1",
+    )
+    .await;
+    let today_out = count_rows(
+        &state.db,
+        "SELECT COUNT(*) FROM attendance WHERE kind='out' AND substr(ts,1,10)=$1",
         &[&today],
-    );
-    let rejected_today = count(
-        "SELECT COUNT(*) FROM rejections WHERE substr(ts,1,10)=?1",
+    )
+    .await;
+    let rejected_today = count_rows(
+        &state.db,
+        "SELECT COUNT(*) FROM rejections WHERE substr(ts,1,10)=$1",
         &[&today],
-    );
-    drop(c);
-    let settings = load_settings(&state.db);
+    )
+    .await;
+    let settings = load_settings(&state.db).await;
     Ok(Json(json!({
         "date_utc": today,
         "employees": employees,
@@ -730,73 +801,78 @@ async fn admin_attendance(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&state, &headers)?;
+    require_admin(&state, &headers).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let c = state.db.lock().unwrap();
-    let mut stmt = c
-        .prepare(
-            "SELECT a.id, e.employee_code, e.name, a.kind, a.ts, a.lat, a.lon, a.accuracy_m,
-                    a.distance_m, a.face_score, a.liveness, a.integrity_json, a.photo_path
-             FROM attendance a JOIN employees e ON e.id = a.employee_id
-             WHERE (?1 IS NULL OR substr(a.ts,1,10) = ?1)
-             ORDER BY a.id DESC LIMIT ?2",
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let rows: Vec<Value> = stmt
-        .query_map(params![q.date, limit], |r| {
-            let integrity: String = r.get(11)?;
-            let photo: Option<String> = r.get(12)?;
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "employee_code": r.get::<_, String>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "kind": r.get::<_, String>(3)?,
-                "ts": r.get::<_, String>(4)?,
-                "lat": r.get::<_, f64>(5)?,
-                "lon": r.get::<_, f64>(6)?,
-                "accuracy_m": r.get::<_, f64>(7)?,
-                "distance_m": r.get::<_, f64>(8)?,
-                "face_score": r.get::<_, f64>(9)?,
-                "liveness": r.get::<_, f64>(10)?,
+    let rows = query(
+        &state.db,
+        "SELECT a.id, e.employee_code, e.name, a.kind, a.ts, a.latitude, a.longitude, a.accuracy_m,
+                a.distance_m, a.face_score, a.liveness, a.integrity_json, a.photo_path,
+                a.office_id, a.office_radius_m, a.range_status
+         FROM attendance a JOIN employees e ON e.id = a.employee_id
+         WHERE ($1::TEXT IS NULL OR substr(a.ts,1,10) = $1)
+         ORDER BY a.id DESC LIMIT $2",
+        &[&q.date, &limit],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let integrity: String = r.get(11);
+            let photo: String = r.get(12);
+            json!({
+                "id": r.get::<_, i64>(0),
+                "employee_code": r.get::<_, String>(1),
+                "name": r.get::<_, String>(2),
+                "kind": r.get::<_, String>(3),
+                "ts": r.get::<_, String>(4),
+                "lat": r.get::<_, f64>(5),
+                "lon": r.get::<_, f64>(6),
+                "accuracy_m": r.get::<_, f64>(7),
+                "distance_m": r.get::<_, f64>(8),
+                "face_score": r.get::<_, f64>(9),
+                "liveness": r.get::<_, f64>(10),
+                "office_id": r.get::<_, i64>(13),
+                "office_radius_m": r.get::<_, f64>(14),
+                "range_status": r.get::<_, String>(15),
                 "integrity": serde_json::from_str::<Value>(&integrity).unwrap_or(Value::Null),
-                "photo_url": photo.map(|p| format!("/api/photos/{p}")),
-            }))
+                "photo_url": if photo.is_empty() { None::<String> } else { Some(format!("/api/photos/{photo}")) },
+            })
         })
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .filter_map(|r| r.ok())
         .collect();
-    Ok(Json(json!({"items": rows})))
+    Ok(Json(json!({"items": items})))
 }
 
 async fn admin_employees(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&state, &headers)?;
-    let c = state.db.lock().unwrap();
-    let mut stmt = c
-        .prepare(
-            "SELECT e.id, e.employee_code, e.name, e.role, e.created_at,
-                    CASE WHEN f.employee_id IS NULL THEN 0 ELSE 1 END as enrolled
-             FROM employees e LEFT JOIN face_templates f ON f.employee_id = e.id
-             ORDER BY e.id",
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let rows: Vec<Value> = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "employee_code": r.get::<_, String>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "role": r.get::<_, String>(3)?,
-                "created_at": r.get::<_, String>(4)?,
-                "enrolled": r.get::<_, i64>(5)? != 0,
-            }))
+    require_admin(&state, &headers).await?;
+    let rows = query(
+        &state.db,
+        "SELECT e.id, e.employee_code, e.name, e.role, e.created_at, e.office_id,
+                CASE WHEN f.employee_id IS NULL THEN 0::BIGINT ELSE 1::BIGINT END as enrolled
+         FROM employees e LEFT JOIN face_templates f ON f.employee_id = e.id
+         ORDER BY e.id",
+        &[],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<_, i64>(0),
+                "employee_code": r.get::<_, String>(1),
+                "name": r.get::<_, String>(2),
+                "role": r.get::<_, String>(3),
+                "created_at": r.get::<_, String>(4),
+                "office_id": r.get::<_, Option<i64>>(5),
+                "enrolled": r.get::<_, i64>(6) != 0,
+            })
         })
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .filter_map(|r| r.ok())
         .collect();
-    Ok(Json(json!({"items": rows})))
+    Ok(Json(json!({"items": items})))
 }
 
 async fn admin_create_employee(
@@ -804,7 +880,7 @@ async fn admin_create_employee(
     headers: HeaderMap,
     Json(req): Json<db::NewEmployee>,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&state, &headers)?;
+    require_admin(&state, &headers).await?;
     if req.employee_code.trim().is_empty() || req.name.trim().is_empty() {
         return Err(ApiError::bad("invalid_input", "employee_code and name are required"));
     }
@@ -817,15 +893,21 @@ async fn admin_create_employee(
         _ => return Err(ApiError::bad("invalid_role", "role must be employee or admin")),
     };
     let hash = hash_password(&req.password).map_err(ApiError::internal)?;
-    let c = state.db.lock().unwrap();
-    let res = c.execute(
-        "INSERT INTO employees (employee_code, name, password_hash, role, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![req.employee_code.trim(), req.name.trim(), hash, role, db::now()],
-    );
+    let code = req.employee_code.trim();
+    let name = req.name.trim();
+    let res = query(
+        &state.db,
+        "INSERT INTO employees (employee_code, name, password_hash, role, created_at,
+                                office_id)
+         VALUES ($1, $2, $3, $4, $5,
+                 (SELECT id FROM offices WHERE code = 'DEFAULT'))
+         RETURNING id",
+        &[&code, &name, &hash, &role, &db::now()],
+    )
+    .await;
     match res {
-        Ok(_) => Ok(Json(json!({"id": c.last_insert_rowid(), "employee_code": req.employee_code.trim()}))),
-        Err(e) if e.to_string().contains("UNIQUE") => Err(ApiError::new(
+        Ok(rows) => Ok(Json(json!({"id": rows[0].get::<_, i64>(0), "employee_code": code}))),
+        Err(e) if e.code().map(|c| c.code() == "23505").unwrap_or(false) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "duplicate_employee_code",
             "employee code already exists",
@@ -839,41 +921,41 @@ async fn admin_rejections(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&state, &headers)?;
+    require_admin(&state, &headers).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let c = state.db.lock().unwrap();
-    let mut stmt = c
-        .prepare(
-            "SELECT r.id, e.employee_code, e.name, r.kind, r.ts, r.code, r.detail_json
-             FROM rejections r JOIN employees e ON e.id = r.employee_id
-             ORDER BY r.id DESC LIMIT ?1",
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let rows: Vec<Value> = stmt
-        .query_map(params![limit], |r| {
-            let detail: String = r.get(6)?;
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "employee_code": r.get::<_, String>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "kind": r.get::<_, String>(3)?,
-                "ts": r.get::<_, String>(4)?,
-                "code": r.get::<_, String>(5)?,
+    let rows = query(
+        &state.db,
+        "SELECT r.id, e.employee_code, e.name, r.kind, r.ts, r.code, r.detail_json
+         FROM rejections r JOIN employees e ON e.id = r.employee_id
+         ORDER BY r.id DESC LIMIT $1",
+        &[&limit],
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let detail: String = r.get(6);
+            json!({
+                "id": r.get::<_, i64>(0),
+                "employee_code": r.get::<_, String>(1),
+                "name": r.get::<_, String>(2),
+                "kind": r.get::<_, String>(3),
+                "ts": r.get::<_, String>(4),
+                "code": r.get::<_, String>(5),
                 "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
-            }))
+            })
         })
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .filter_map(|r| r.ok())
         .collect();
-    Ok(Json(json!({"items": rows})))
+    Ok(Json(json!({"items": items})))
 }
 
 async fn admin_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Settings>> {
-    require_admin(&state, &headers)?;
-    Ok(Json(load_settings(&state.db)))
+    require_admin(&state, &headers).await?;
+    Ok(Json(load_settings(&state.db).await))
 }
 
 async fn admin_update_settings(
@@ -881,12 +963,14 @@ async fn admin_update_settings(
     headers: HeaderMap,
     Json(patch): Json<SettingsPatch>,
 ) -> ApiResult<Json<Settings>> {
-    require_admin(&state, &headers)?;
-    let mut settings = load_settings(&state.db);
+    require_admin(&state, &headers).await?;
+    let mut settings = load_settings(&state.db).await;
     settings
         .apply(patch)
         .map_err(|e| ApiError::bad("invalid_settings", e))?;
-    save_settings(&state.db, &settings);
+    save_settings(&state.db, &settings)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(settings))
 }
 

@@ -1,0 +1,16 @@
+{
+  "0": "db.rs",
+  "1": "src/api.rs",
+  "2": "anti_mock.rs",
+  "3": "tests/api.rs",
+  "4": "face.rs",
+  "5": "admin-web/src/main.rs",
+  "6": "core/src/lib.rs",
+  "7": "PolicyViolation",
+  "8": "attestation.rs",
+  "9": "absen-core",
+  "10": "absen-admin-web",
+  "11": "Settings",
+  "12": "db",
+  "13": "migrations.rs"
+}

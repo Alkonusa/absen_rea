@@ -1,121 +1,102 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use absen_core::Office;
 use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, NoTls, Row};
 
 use crate::config::Settings;
+use crate::migrations::{self, SeedOffice};
 
-pub type Db = Arc<Mutex<Connection>>;
+pub type Db = Arc<Client>;
+pub type DbResult<T> = Result<T, tokio_postgres::Error>;
 
-pub fn open(path: &str, initial: &Settings, admin_code: &str, admin_password: &str) -> rusqlite::Result<Db> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+/// Connect to PostgreSQL (started by docker compose), apply versioned
+/// migrations, seed the global policy and bootstrap the admin account.
+pub async fn open(
+    url: &str,
+    initial: &Settings,
+    seed: SeedOffice,
+    admin_code: &str,
+    admin_password: &str,
+) -> Result<Db, String> {
+    let (mut client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .map_err(|e| format!("connect database ({}): {e}", redact_url(url)))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::error!("postgres connection error: {e}");
         }
-    }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        r#"
-        PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE IF NOT EXISTS employees (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            employee_code TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('employee','admin')),
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS face_templates (
-            employee_id INTEGER PRIMARY KEY REFERENCES employees(id) ON DELETE CASCADE,
-            embedding BLOB NOT NULL,
-            liveness REAL NOT NULL,
-            photo_path TEXT,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sessions (
-            token TEXT PRIMARY KEY,
-            employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
-            created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS challenges (
-            nonce TEXT PRIMARY KEY,
-            employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
-            purpose TEXT NOT NULL CHECK (purpose IN ('enroll','clock')),
-            expires_at TEXT NOT NULL,
-            used_at TEXT
-        );
-        CREATE TABLE IF NOT EXISTS attendance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL CHECK (kind IN ('in','out')),
-            ts TEXT NOT NULL,
-            lat REAL NOT NULL,
-            lon REAL NOT NULL,
-            accuracy_m REAL NOT NULL,
-            distance_m REAL NOT NULL,
-            face_score REAL NOT NULL,
-            liveness REAL NOT NULL,
-            integrity_json TEXT NOT NULL,
-            photo_path TEXT
-        );
-        CREATE TABLE IF NOT EXISTS rejections (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            ts TEXT NOT NULL,
-            code TEXT NOT NULL,
-            detail_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        "#,
-    )?;
+    });
+    migrations::run(&mut client, seed).await?;
 
-    let conn = Arc::new(Mutex::new(conn));
-    // Seed settings if absent.
-    let existing: Option<String> = {
-        let c = conn.lock().unwrap();
-        c.query_row("SELECT value FROM settings WHERE key='policy'", [], |r| r.get(0))
-            .optional()?
-    };
+    let existing: Option<String> = client
+        .query_opt("SELECT value FROM settings WHERE key = 'policy'", &[])
+        .await
+        .map_err(|e| format!("read settings policy: {e}"))?
+        .map(|r| r.get(0));
     if existing.is_none() {
-        save_settings(&conn, initial);
+        save_settings_on(&client, initial)
+            .await
+            .map_err(|e| format!("seed settings policy: {e}"))?;
     }
-    // Bootstrap admin when the database has no admin yet.
-    let admin_exists: i64 = {
-        let c = conn.lock().unwrap();
-        c.query_row(
-            "SELECT COUNT(*) FROM employees WHERE role='admin'",
-            [],
-            |r| r.get(0),
-        )?
-    };
+
+    let admin_exists: i64 = client
+        .query_one("SELECT COUNT(*) FROM employees WHERE role = 'admin'", &[])
+        .await
+        .map_err(|e| format!("count admins: {e}"))?
+        .get(0);
     if admin_exists == 0 {
-        let hash = hash_password(admin_password).map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e,
-            )))
-        })?;
-        let c = conn.lock().unwrap();
-        c.execute(
-            "INSERT OR IGNORE INTO employees (employee_code, name, password_hash, role, created_at)
-             VALUES (?1, 'Administrator', ?2, 'admin', ?3)",
-            params![admin_code, hash, now()],
-        )?;
+        let hash = hash_password(admin_password).map_err(|e| format!("hash admin password: {e}"))?;
+        client
+            .execute(
+                "INSERT INTO employees (employee_code, name, password_hash, role, created_at)
+                 VALUES ($1, 'Administrator', $2, 'admin', $3)
+                 ON CONFLICT (employee_code) DO NOTHING",
+                &[&admin_code, &hash, &now()],
+            )
+            .await
+            .map_err(|e| format!("bootstrap admin: {e}"))?;
     }
-    Ok(conn)
+    Ok(Arc::new(client))
+}
+
+fn redact_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host)) => format!("{scheme}://***@{host}"),
+            None => format!("{scheme}://***"),
+        },
+        None => "***".into(),
+    }
+}
+
+pub async fn query(
+    db: &Db,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> DbResult<Vec<Row>> {
+    db.query(sql, params).await
+}
+
+pub async fn execute(
+    db: &Db,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> DbResult<u64> {
+    db.execute(sql, params).await
 }
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
+}
+
+pub fn today_jakarta() -> String {
+    let jakarta = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    Utc::now().with_timezone(&jakarta).format("%Y-%m-%d").to_string()
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
@@ -135,34 +116,47 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
     }
 }
 
-pub fn load_settings(db: &Db) -> Settings {
-    let c = db.lock().unwrap();
-    let raw: Option<String> = c
-        .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| r.get(0))
-        .optional()
+pub async fn load_settings(db: &Db) -> Settings {
+    db.query_opt("SELECT value FROM settings WHERE key = 'policy'", &[])
+        .await
         .ok()
-        .flatten();
-    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Settings>(&r.get::<_, String>(0)).ok())
         .unwrap_or_default()
 }
 
-pub fn save_settings(db: &Db, settings: &Settings) {
-    let c = db.lock().unwrap();
+async fn save_settings_on(client: &Client, settings: &Settings) -> DbResult<()> {
     let raw = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
-    let _ = c.execute(
-        "INSERT INTO settings (key, value) VALUES ('policy', ?1)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![raw],
-    );
+    client
+        .execute(
+            "INSERT INTO settings (key, value) VALUES ('policy', $1)
+             ON CONFLICT (key) DO NOTHING",
+            &[&raw],
+        )
+        .await?;
+    Ok(())
 }
 
-pub fn create_session(db: &Db, employee_id: i64, token: &str) -> rusqlite::Result<()> {
+pub async fn save_settings(db: &Db, settings: &Settings) -> DbResult<()> {
+    let raw = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
+    execute(
+        db,
+        "INSERT INTO settings (key, value) VALUES ('policy', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[&raw],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn create_session(db: &Db, employee_id: i64, token: &str) -> DbResult<()> {
     let expires = (Utc::now() + Duration::hours(12)).to_rfc3339();
-    let c = db.lock().unwrap();
-    c.execute(
-        "INSERT INTO sessions (token, employee_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![token, employee_id, now(), expires],
-    )?;
+    execute(
+        db,
+        "INSERT INTO sessions (token, employee_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+        &[&token, &employee_id, &now(), &expires],
+    )
+    .await?;
     Ok(())
 }
 
@@ -174,61 +168,53 @@ pub struct SessionInfo {
     pub role: String,
 }
 
-pub fn session_from_token(db: &Db, token: &str) -> Option<SessionInfo> {
-    let c = db.lock().unwrap();
-    let row = c
-        .query_row(
+pub async fn session_from_token(db: &Db, token: &str) -> Option<SessionInfo> {
+    let row = db
+        .query_opt(
             "SELECT e.id, e.employee_code, e.name, e.role, s.expires_at
              FROM sessions s JOIN employees e ON e.id = s.employee_id
-             WHERE s.token = ?1",
-            params![token],
-            |r| {
-                Ok((
-                    SessionInfo {
-                        employee_id: r.get(0)?,
-                        employee_code: r.get(1)?,
-                        name: r.get(2)?,
-                        role: r.get(3)?,
-                    },
-                    r.get::<_, String>(4)?,
-                ))
-            },
+             WHERE s.token = $1",
+            &[&token],
         )
-        .optional()
+        .await
         .ok()
         .flatten()?;
-    if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&row.1) {
-        if exp.with_timezone(&Utc) < Utc::now() {
-            return None;
-        }
+    let expires: String = row.get(4);
+    if chrono::DateTime::parse_from_rfc3339(&expires)
+        .map(|exp| exp.with_timezone(&Utc) < Utc::now())
+        .unwrap_or(true)
+    {
+        return None;
     }
-    Some(row.0)
+    Some(SessionInfo {
+        employee_id: row.get(0),
+        employee_code: row.get(1),
+        name: row.get(2),
+        role: row.get(3),
+    })
 }
 
-pub fn is_enrolled(db: &Db, employee_id: i64) -> bool {
-    let c = db.lock().unwrap();
-    c.query_row(
-        "SELECT 1 FROM face_templates WHERE employee_id = ?1",
-        params![employee_id],
-        |_| Ok(()),
+pub async fn is_enrolled(db: &Db, employee_id: i64) -> bool {
+    db.query_opt(
+        "SELECT 1 FROM face_templates WHERE employee_id = $1",
+        &[&employee_id],
     )
-    .optional()
+    .await
     .ok()
     .flatten()
     .is_some()
 }
 
-pub fn get_template(db: &Db, employee_id: i64) -> Option<Vec<f32>> {
-    let c = db.lock().unwrap();
-    let blob: Option<Vec<u8>> = c
-        .query_row(
-            "SELECT embedding FROM face_templates WHERE employee_id = ?1",
-            params![employee_id],
-            |r| r.get(0),
+pub async fn get_template(db: &Db, employee_id: i64) -> Option<Vec<f32>> {
+    let blob: Option<Vec<u8>> = db
+        .query_opt(
+            "SELECT embedding FROM face_templates WHERE employee_id = $1",
+            &[&employee_id],
         )
-        .optional()
+        .await
         .ok()
-        .flatten();
+        .flatten()
+        .map(|r| r.get(0));
     blob.map(|b| {
         b.chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -249,53 +235,60 @@ pub struct NewEmployee {
     pub role: Option<String>,
 }
 
-/// Consume a one-time challenge. Returns Ok(true) only if it existed, belonged
-/// to the employee, matched the purpose and was unexpired/unused.
-pub fn consume_challenge(db: &Db, employee_id: i64, nonce: &str, purpose: &str) -> bool {
-    let mut c = db.lock().unwrap();
-    let tx = match c.transaction() {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    let row: Option<(i64, String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT employee_id, purpose, expires_at, used_at FROM challenges WHERE nonce = ?1",
-            params![nonce],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+/// Return the employee's assigned office, with any per-employee radius override
+/// already applied. Falls back to the `DEFAULT` office for unassigned staff.
+pub async fn get_employee_office(db: &Db, employee_id: i64) -> Option<Office> {
+    let row = db
+        .query_opt(
+            "SELECT o.id, o.code, o.name, o.latitude, o.longitude,
+                    COALESCE(e.radius_override_m, o.radius_m)
+             FROM employees e
+             JOIN offices o ON o.id = COALESCE(
+                 e.office_id, (SELECT id FROM offices WHERE code = 'DEFAULT'))
+             WHERE e.id = $1 AND o.is_active = 1",
+            &[&employee_id],
         )
-        .optional()
+        .await
         .ok()
-        .flatten();
-    let Some((owner, p, expires, used)) = row else {
-        return false;
-    };
-    if owner != employee_id || p != purpose || used.is_some() {
-        return false;
-    }
-    let unexpired = chrono::DateTime::parse_from_rfc3339(&expires)
-        .map(|e| e.with_timezone(&Utc) > Utc::now())
-        .unwrap_or(false);
-    if !unexpired {
-        return false;
-    }
-    let updated = tx
-        .execute(
-            "UPDATE challenges SET used_at = ?1 WHERE nonce = ?2 AND used_at IS NULL",
-            params![now(), nonce],
-        )
-        .unwrap_or(0);
-    if updated != 1 {
-        return false;
-    }
-    tx.commit().is_ok()
+        .flatten()?;
+    Some(Office {
+        id: row.get(0),
+        code: row.get(1),
+        name: row.get(2),
+        latitude: row.get(3),
+        longitude: row.get(4),
+        radius_m: row.get(5),
+    })
 }
 
-pub fn insert_challenge(db: &Db, employee_id: i64, nonce: &str, purpose: &str, ttl_secs: i64) -> rusqlite::Result<()> {
+/// Atomically consume a one-time challenge: returns true only when the nonce
+/// existed, belonged to the employee, matched the purpose and was unexpired.
+pub async fn consume_challenge(db: &Db, employee_id: i64, nonce: &str, purpose: &str) -> bool {
+    let updated = db
+        .execute(
+            "UPDATE challenges SET used_at = $1
+             WHERE nonce = $2 AND employee_id = $3 AND purpose = $4
+               AND used_at IS NULL AND expires_at::timestamptz > now()",
+            &[&now(), &nonce, &employee_id, &purpose],
+        )
+        .await
+        .unwrap_or(0);
+    updated == 1
+}
+
+pub async fn insert_challenge(
+    db: &Db,
+    employee_id: i64,
+    nonce: &str,
+    purpose: &str,
+    ttl_secs: i64,
+) -> DbResult<()> {
     let expires = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
-    let c = db.lock().unwrap();
-    c.execute(
-        "INSERT INTO challenges (nonce, employee_id, purpose, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![nonce, employee_id, purpose, expires],
-    )?;
+    execute(
+        db,
+        "INSERT INTO challenges (nonce, employee_id, purpose, expires_at) VALUES ($1, $2, $3, $4)",
+        &[&nonce, &employee_id, &purpose, &expires],
+    )
+    .await?;
     Ok(())
 }
